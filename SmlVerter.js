@@ -1377,14 +1377,22 @@
     bhEps = typeof globalThis.SML_EPS === "number" ? globalThis.SML_EPS : 0.4;
     const minAreaPx = typeof globalThis.SML_MIN_AREA_PX === "number" ? globalThis.SML_MIN_AREA_PX : 3; let skippedTiny = 0;
     const flat = []; let fid = 310000001;
+    const items = [];
     const walk = (list) => { for (const l of list) {
       if (l.kind === "group") { walk(l.layers); continue; }
       const subs = l.kind === "shape" && l.pathData ? splitSubpaths(l.pathData) : [];
       const parts = subs.length > 1 && !l.stroke ? subs : [null];
-      parts.forEach((sp, i) => {
+      parts.forEach((sp, i) => { items.push({ l, sp, i, d: sp ?? l.pathData, opaque: l.kind === "shape" && !l.stroke && l.fillType === "color" && /^#ff/i.test(l.fillColor || "") }); });
+    } };
+    walk(layers);
+    const occR = typeof globalThis.SML_OCC === "number" ? globalThis.SML_OCC : 0;
+    const occ = occR > 0 && globalThis.SML_CULL !== false ? occBuild(items, viewport.width, viewport.height) : null;
+    items.forEach((it, idx) => {
+      const { l, sp, i } = it;
         let d = sp ?? l.pathData; let arPx = 1e12;
         if (l.kind === "shape" && !l.stroke && d) {
-          const p = bhParse(d);
+          let p = bhParse(d);
+          if (p && occ) { const q0 = occSimplify(p, idx, occ, occR); if (q0) p = q0; }
           if (p) {
             // aman: kalau hasil penyederhanaan mengubah luas/ukuran terlalu banyak (bentuk tipis seperti mulut), coba lebih halus, lalu pakai aslinya
             const a0 = Math.abs(bhArea(p)); const bb = (sp) => { const a = bhAnchors(sp); let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9; for (const t of a) { if (t[0] < x0) x0 = t[0]; if (t[0] > x1) x1 = t[0]; if (t[1] < y0) y0 = t[1]; if (t[1] > y1) y1 = t[1]; } return [x1 - x0, y1 - y0]; };
@@ -1403,8 +1411,6 @@
         }
         flat.push({ ...l, id: 0, _area: arPx, label: i ? `${l.label}.${i + 1}` : l.label, pathData: d });
       });
-    } };
-    walk(layers);
     {
       const maxShapes = typeof globalThis.SML_MAX_SHAPES === "number" ? globalThis.SML_MAX_SHAPES : 0;
       let res = flat;
@@ -1414,7 +1420,9 @@
       flat.forEach((f) => { f.id = fid++; delete f._area; });
     }
     layers.length = 0;
-    layers.push({ kind: "group", id: 300000001, label: "SVG Lossless Layer", layers: flat });
+    // dibagi ke beberapa grup (embedScene). Terbukti di Alight: 700 shape dalam 1 grup crash, tetapi 2 grup x 350 lancar.
+    { const G = Math.max(50, typeof globalThis.SML_GROUP_SIZE === "number" ? globalThis.SML_GROUP_SIZE : 350);
+      for (let g = 0, k = 0; g < flat.length || k === 0; g += G, k += 1) layers.push({ kind: "group", id: 300000001 + k, label: k === 0 ? "SVG Lossless Layer" : `SVG Lossless Layer ${k + 1}`, layers: flat.slice(g, g + G) }); }
     const project = { metadata: { title, width: viewport.width, height: viewport.height, fps: 30, totalTime: 1000, backgroundColor: "#00000000" }, layers, warnings, skippedElements: skipped.count };
     if (layers.length === 0) throw new Error("No supported SVG vector layers were found.");
     return { project };
@@ -1557,9 +1565,36 @@
     const bbox = polys.map((pl) => { let a = 1e9, b = 1e9, c = -1e9, d = -1e9; for (const q of pl) { if (q[0] < a) a = q[0]; if (q[0] > c) c = q[0]; if (q[1] < b) b = q[1]; if (q[1] > d) d = q[1]; } return [a, b, c, d]; });
     const rgb = (f) => { const m = /^#?[0-9a-f]{2}([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(f.fillColor || ""); return f.fillType === "color" && m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : null; };
     const cols = flat.map(rgb);
+    // PATCHED: buang shape kembar ("kagebunshin"): warna sama + kotak hampir sama = tumpukan ganda; yang di bawah dibuang.
+    const dup = new Uint8Array(n);
+    if (globalThis.SML_DEDUPE !== false) {
+      const own = new Int32Array(cw * ch);
+      for (let k = 0, p = 0; k < own.length; k += 1, p += 4) { if (px[p + 3] < 250) continue; const id = (px[p] << 16) | (px[p + 1] << 8) | px[p + 2]; own[k] = id >= 1 && id <= n ? id : 0; }
+      const seen = new Map();
+      for (let i = n - 1; i >= 0; i -= 1) {                       // dari atas ke bawah: yang teratas dipertahankan
+        if (!cols[i] || polys[i].length < 3) continue;
+        const b = bbox[i]; const q = (v) => Math.round(v / 3);
+        const key = `${cols[i][0] >> 3},${cols[i][1] >> 3},${cols[i][2] >> 3}|${q(b[0])},${q(b[1])},${q(b[2])},${q(b[3])}`;
+        if (seen.has(key)) dup[i] = 1; else seen.set(key, i);
+      }
+      // sisa tipis: shape yang hanya terlihat sebagai pinggiran sempit dan warnanya nyaris sama dengan shape yang menutupinya
+      for (let i = 0; i < n; i += 1) {
+        if (dup[i] || !cols[i] || vis[i] < minVis) continue;
+        const areaPx = Math.abs(hfArea(polys[i])) * sc * sc; if (!(areaPx > 40) || vis[i] > 0.15 * areaPx) continue;
+        const cnt = new Map(); const pl = polys[i]; const step = Math.max(1, Math.floor(pl.length / 40));
+        for (let k = 0; k < pl.length; k += step) {
+          for (const [dx, dy] of [[1.5, 0], [-1.5, 0], [0, 1.5], [0, -1.5]]) {
+            const x = Math.floor(pl[k][0] * sc + cw / 2 + dx), y = Math.floor(pl[k][1] * sc + ch / 2 + dy); if (x < 0 || y < 0 || x >= cw || y >= ch) continue;
+            const o = own[y * cw + x] - 1; if (o > i) cnt.set(o, (cnt.get(o) || 0) + 1);
+          }
+        }
+        let best = -1, bc = 0; for (const [o, c] of cnt) if (c > bc) { bc = c; best = o; }
+        if (best >= 0 && cols[best] && Math.hypot(cols[i][0] - cols[best][0], cols[i][1] - cols[best][1], cols[i][2] - cols[best][2]) < 14) dup[i] = 1;
+      }
+    }
     const score = new Float64Array(n);
     for (let i = 0; i < n; i += 1) {
-      if (vis[i] < minVis) { score[i] = -1; continue; }
+      if (vis[i] < minVis || dup[i]) { score[i] = -1; continue; }
       let w = 20;
       if (cols[i]) {
         const X = (fx[i] + 0.5) / sc - W / 2, Y = (fy[i] + 0.5) / sc - H / 2; let below = [255, 255, 255];
@@ -1586,7 +1621,7 @@
         keepIdx = keepIdx.filter((i) => chosen.has(i));
       }
     }
-    globalThis.SML_VIS_STATS = { total: n, invisible: score.reduce((a, v) => a + (v < 0 ? 1 : 0), 0), kept: keepIdx.length };
+    globalThis.SML_VIS_STATS = { total: n, duplicates: dup.reduce((a, v) => a + v, 0), invisible: score.reduce((a, v) => a + (v < 0 ? 1 : 0), 0), kept: keepIdx.length };
     return keepIdx.map((i) => flat[i]);
   }
 
@@ -1683,6 +1718,71 @@
     const last = segs[segs.length - 1].p; const st = curves[0][0];
     if (Math.hypot(last[0] - st[0], last[1] - st[1]) > 1e-6) segs.push({ t: "L", p: st }); else segs[segs.length - 1].p = st;
     return { start: st, segs };
+  }
+
+  // PATCHED: penyederhanaan sadar-tertutup. Bagian tepi sebuah shape yang tertutup shape di atasnya tidak terlihat,
+  // jadi boleh disederhanakan jauh lebih kasar (celah rambut, tepi bertumpuk, dst.) tanpa mengubah gambar.
+  function occBuild(items, W, H) {
+    const doc = globalThis.document;
+    const mk = (w, h) => (typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(w, h) : doc && doc.createElement ? Object.assign(doc.createElement("canvas"), { width: w, height: h }) : null);
+    const sc = Math.min(1, 1000 / Math.max(W, H)); const cw = Math.max(1, Math.round(W * sc)), ch = Math.max(1, Math.round(H * sc));
+    const cv = mk(cw, ch); if (!cv || typeof Path2D === "undefined") return null;
+    const ctx = cv.getContext("2d", { willReadFrequently: true }); if (!ctx) return null;
+    ctx.setTransform(sc, 0, 0, sc, cw / 2, ch / 2);
+    const n = items.length;
+    for (let i = 0; i < n; i += 1) {
+      if (!items[i].opaque) continue;
+      const id = i + 1; ctx.fillStyle = `rgb(${(id >> 16) & 255},${(id >> 8) & 255},${id & 255})`;
+      try { ctx.fill(new Path2D(items[i].d)); } catch (e) { /* abaikan */ }
+    }
+    const px = ctx.getImageData(0, 0, cw, ch).data; const own = new Int32Array(cw * ch);
+    for (let k = 0, p = 0; k < own.length; k += 1, p += 4) { if (px[p + 3] < 250) continue; const id = (px[p] << 16) | (px[p + 1] << 8) | px[p + 2]; own[k] = id >= 1 && id <= n ? id : 0; }
+    return { own, cw, ch, sc, W, H };
+  }
+  function occDense(sp) {
+    const pts = [sp.start]; let cur = sp.start;
+    for (const sg of sp.segs) {
+      if (sg.t === "L") pts.push(sg.p);
+      else for (let k = 1; k <= 8; k += 1) { const t = k / 8, m = 1 - t; pts.push([m * m * m * cur[0] + 3 * m * m * t * sg.c1[0] + 3 * m * t * t * sg.c2[0] + t * t * t * sg.p[0], m * m * m * cur[1] + 3 * m * m * t * sg.c1[1] + 3 * m * t * t * sg.c2[1] + t * t * t * sg.p[1]]); }
+      cur = sg.p;
+    }
+    if (pts.length > 1 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 1e-9) pts.pop();
+    return pts;
+  }
+  function occRdp(pts, tol) {
+    if (pts.length < 3) return pts.slice();
+    const keep = new Uint8Array(pts.length); keep[0] = keep[pts.length - 1] = 1; const st = [[0, pts.length - 1]];
+    while (st.length) {
+      const [a, b] = st.pop(); let md = -1, mi = -1; const ax = pts[a][0], ay = pts[a][1], bx = pts[b][0], by = pts[b][1]; const dx = bx - ax, dy = by - ay, L = Math.hypot(dx, dy) || 1e-9;
+      for (let i = a + 1; i < b; i += 1) { const d = Math.abs((pts[i][0] - ax) * dy - (pts[i][1] - ay) * dx) / L; if (d > md) { md = d; mi = i; } }
+      if (md > tol && mi > 0) { keep[mi] = 1; st.push([a, mi], [mi, b]); }
+    }
+    return pts.filter((_, i) => keep[i]);
+  }
+  // kembalikan sp baru (poligon) atau null bila tak ada yang bisa dihemat
+  function occSimplify(sp, idx, occ, r) {
+    const P = occDense(sp); const n = P.length; if (n < 8) return null;
+    const { own, cw, ch, sc, W, H } = occ; const dirs = [[0, 0], [r, 0], [-r, 0], [0, r], [0, -r], [r, r], [-r, r], [r, -r], [-r, -r]];
+    const cov = new Uint8Array(n);
+    for (let i = 0; i < n; i += 1) {
+      let ok = 1;
+      for (const [dx, dy] of dirs) { const x = Math.floor((P[i][0] + dx) * sc + cw / 2), y = Math.floor((P[i][1] + dy) * sc + ch / 2); if (x < 0 || y < 0 || x >= cw || y >= ch || own[y * cw + x] - 1 <= idx) { ok = 0; break; } }
+      cov[i] = ok;
+    }
+    let start = -1; for (let i = 0; i < n; i += 1) if (!cov[i]) { start = i; break; }
+    if (start < 0) return null;
+    const out = []; let i = 0;
+    while (i < n) {
+      const k = (start + i) % n;
+      if (!cov[k]) { out.push(P[k]); i += 1; continue; }
+      let j = i; while (j < n && cov[(start + j) % n]) j += 1;
+      const run = []; for (let t = i - 1; t <= j; t += 1) run.push(P[(start + t + n) % n]);
+      const simp = occRdp(run, r * 0.8); for (let t = 1; t < simp.length - 1; t += 1) out.push(simp[t]);
+      i = j;
+    }
+    if (out.length >= n * 0.95 || out.length < 3) return null;
+    const segs = out.slice(1).map((p) => ({ t: "L", p })); segs.push({ t: "L", p: out[0] });
+    return { start: out[0], segs };
   }
   var holeSeq = 0;
   function hfAnchors(sub) {
